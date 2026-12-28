@@ -1,276 +1,170 @@
-import streamlit as st      
-import joblib
-import xgboost as xgb
-import numpy as np
+"""Run: streamlit run 02_PBL连接件.py"""
+from pathlib import Path
 import base64
-import os
+import json
+import math
 import pandas as pd
+import streamlit as st
+import xgboost as xgb
 
-st.set_page_config(layout="wide")
-
-def set_background(image_name):
-    # 获取脚本所在目录
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    image_path = os.path.join(current_dir, image_name)
-
-    if not os.path.exists(image_path):
-        st.error(f"找不到背景图片: {image_path}")
-        return
-
-    # 1️⃣ 读取图片并生成 base64
-    with open(image_path, "rb") as f:
-        data = f.read()
-    img_base64 = base64.b64encode(data).decode()  # ✅ 一定要在 f-string 前生成
-
-    # 2️⃣ 注入 CSS
-    st.markdown(
-        f"""
-        <style>
-        .stApp {{
-            background-image: url("data:image/jpg;base64,{img_base64}");
-            background-size: cover;
-            background-position: center;
-            background-repeat: no-repeat;
-        }}
-
-        /* 背景浅化 */
-        .stApp::before {{
-            content: "";
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(255, 255, 255, 0.3); /* 越大越浅 */
-            z-index: -1;
-        }}
-
-        /* 控件半透明背景 */
-        .stBlock {{
-            background: rgba(255, 255, 255, 0.3);
-            padding: 1rem;
-            border-radius: 10px;
-        }}
-        </style>
-        """,
-        unsafe_allow_html=True
-    )
-
-# ---------------- 调用背景图 ----------------
-set_background("1.jpg")  # 这里写你的图片名
-
-def load_model(model_filename):
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    model_path = os.path.join(current_dir, model_filename)
-    
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"未找到模型文件！程序尝试访问的具体路径为: {model_path}")
-    
-    model = xgb.XGBRegressor()
-    model.load_model(model_path)
-    return model
-
-# —— 调用函数 —— 
-PBL_model = load_model("PBL_model.json")
-
-# ==================== 全局样式放大优化 ====================
-st.markdown("""
-<style>
-html, body, [class*="css"] {
-    font-family: 'SimSun', 'Times New Roman', serif !important;
+ROOT = Path(__file__).resolve().parent
+FEATURES = ['dp','np','t','hp','fyp','Ec','fcu','dr','fyr','Test_Type','Bearing_Flag']
+RANGES = {
+    'dp':(17.5,100.0), 'np':(1,6), 't':(5.0,46.0), 'hp':(80.0,300.0),
+    'fyp':(240.75,454.0), 'Ec':(17.9,57.3), 'fcu':(20.1,75.4),
+    'dr':(0.0,32.0), 'fyr':(0.0,493.0), 'Test_Type':(0,1), 'Bearing_Flag':(0,1),
 }
+# name, symbol HTML, unit, key, default, displayed database range
+PARAMETERS = [
+    ('孔径','<i>d</i><sub>p</sub>','mm','dp',60.0,'17.5–100'),
+    ('孔数','<i>n</i><sub>p</sub>','','np',1,'1–6（整数）'),
+    ('钢筋直径','<i>d</i><sub>r</sub>','mm','dr',20.0,'0 或 12–32'),
+    ('PBL板厚','<i>t</i>','mm','t',20.0,'5–46'),
+    ('PBL板高','<i>h</i><sub>p</sub>','mm','hp',150.0,'80–300'),
+    ('试验类型','TT','','Test_Type',0,'0 或 1'),
+    ('PBL板屈服强度','<i>f</i><sub>yp</sub>','MPa','fyp',345.0,'240.75–454'),
+    ('混凝土弹性模量','<i>E</i><sub>c</sub>','GPa','Ec',30.0,'17.9–57.3'),
+    ('端部是否承压','BF','','Bearing_Flag',0,'0 或 1'),
+    ('混凝土立方体抗压强度','<i>f</i><sub>cu</sub>','MPa','fcu',50.0,'20.1–75.4'),
+    ('钢筋屈服强度','<i>f</i><sub>yr</sub>','MPa','fyr',400.0,'0 或 335–493'),
+]
 
-/* 平台标题放大 */
-.stTitle {
-    font-size: 38px !important;
-    font-weight: bold !important;
-}
+def validate_values(values):
+    errors=[]
+    names={row[3]:row[0] for row in PARAMETERS}
+    for key,(low,high) in RANGES.items():
+        value=values.get(key)
+        if value is None or not math.isfinite(float(value)) or not low<=value<=high:
+            errors.append(f'{names[key]}超出数据库范围：{low:g}–{high:g}。')
+        elif key in ('np','Test_Type','Bearing_Flag') and float(value)!=int(value):
+            errors.append(f'{names[key]}必须为整数。')
+    if 0<values.get('dr',0)<12:
+        errors.append('钢筋直径须为0或12–32 mm。')
+    if 0<values.get('fyr',0)<335:
+        errors.append('钢筋屈服强度须为0或335–493 MPa。')
+    if (values.get('dr')==0)!=(values.get('fyr')==0):
+        errors.append('无贯穿钢筋时，钢筋直径和钢筋屈服强度均应为0；有钢筋时两项均应大于0。')
+    return errors
 
-/* 平台说明文字放大 */
-.stMarkdown div[style*="line-height"] {
-    font-size: 28px !important;
-}
+@st.cache_resource
+def load_models():
+    models={}
+    for name,filename,objective in (
+        ('mean','PBL_model.json','reg:squarederror'),
+        ('q05','PBL_q05_model.json','reg:quantileerror'),
+    ):
+        path=ROOT/filename
+        if not path.is_file():
+            raise FileNotFoundError(f'缺少模型文件：{filename}')
+        model=xgb.XGBRegressor()
+        model.load_model(path)
+        booster=model.get_booster()
+        config=json.loads(booster.save_config())['learner']['objective']
+        if booster.feature_names!=FEATURES or config['name']!=objective:
+            raise ValueError(f'{filename}的特征或目标函数与平台不一致。')
+        if name=='q05':
+            alpha=json.loads(config['quantile_loss_param']['quantile_alpha'])
+            if len(alpha)!=1 or not math.isclose(float(alpha[0]),.05):
+                raise ValueError('分位数模型必须使用τ=0.05。')
+        models[name]=model
+    return models
 
-/* 全局输入框、标签、下拉菜单字体放大 */
-input, select, textarea, label, div, span {
-    font-family: 'Times New Roman', 'SimSun', serif !important;
-    font-size: 28px !important;
-}
+def clear_results():
+    st.session_state.pop('pbl_results',None)
 
-/* 参数说明与输入框间距 */
-.stNumberInput > label, .stMarkdown {
-    margin-bottom: 4px !important;
-}
+def main():
+    st.set_page_config(page_title='PBL连接件抗剪承载力预测平台',layout='wide')
+    st.markdown('''<style>
+    .stApp{background:#f3f4f5;color:#1c2227;}
+    .block-container{max-width:1440px;padding:1.6rem 1.5rem 2rem;}
+    html,body,[data-testid="stAppViewContainer"],.stMarkdown,p,label,input,button,[data-baseweb="select"]{font-family:"Times New Roman","SimSun","Songti SC",serif;}
+    .pbl-header{background:#dce5ec;border:1px solid #adb8c1;text-align:center;padding:15px 12px;margin-bottom:20px;}
+    .pbl-header h1{font-size:28px;line-height:1.4;margin:0;padding:0;font-family:"SimSun","Songti SC",serif;}
+    .pbl-subtitle{font-size:18px;margin:4px 0 0;}
+    [data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:0!important;border-color:#727a81!important;}
+    .pbl-section{font-size:20px;font-weight:bold;border-bottom:1px solid #b7bfc5;padding-bottom:8px;margin-bottom:10px;}
+    .pbl-column{font-size:16px;font-weight:bold;text-align:center;padding:4px 0;}
+    .pbl-label,.pbl-range{font-size:15px;line-height:1.4;min-height:40px;display:flex;align-items:center;gap:4px;}
+    .pbl-range{justify-content:center;white-space:nowrap;}
+    .pbl-label sub{font-style:normal;font-size:75%;align-self:center;position:relative;top:4px;margin-left:-4px;}
+    [data-testid="stNumberInput"] input{font-size:16px;color:#1c2227;}
+    [data-baseweb="input"],[data-baseweb="select"]>div{border-radius:0!important;background:white;}
+    [data-testid="stButton"] button{border-radius:0;border:1px solid #667c8d;min-height:42px;font-size:16px;}
+    [data-testid="stButton"] button[kind="primary"]{background:#395d78;color:white;}
+    .pbl-note{font-size:14px;color:#505a63;line-height:1.7;}
+    .pbl-image{display:block;width:100%;height:390px;object-fit:contain;background:white;}
+    .pbl-result{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #dce0e3;padding:18px 4px;gap:15px;font-size:17px;}
+    .pbl-value{font-size:26px;font-variant-numeric:tabular-nums;white-space:nowrap;}
+    @media(max-width:800px){.pbl-image{height:300px;}.block-container{padding:1rem;}.pbl-header h1{font-size:23px;}}
+    </style>''',unsafe_allow_html=True)
+    st.markdown('''<header class="pbl-header"><h1>PBL连接件抗剪承载力预测平台</h1>
+    <p class="pbl-subtitle">Shear Capacity Prediction of PBL Connectors</p></header>''',unsafe_allow_html=True)
+    try:
+        models=load_models()
+    except Exception as exc:
+        st.error(f'模型加载失败：{exc}')
+        st.stop()
+    left,right=st.columns([1.18,1],gap='medium')
+    with left:
+        with st.container(border=True):
+            st.markdown('<div class="pbl-section">输入参数</div>',unsafe_allow_html=True)
+            headings=st.columns([1.65,1,1.05])
+            for col,text in zip(headings,('参数','输入值','数据库范围')):
+                col.markdown(f'<div class="pbl-column">{text}</div>',unsafe_allow_html=True)
+            values={}
+            for name,symbol,unit,key,default,limits in PARAMETERS:
+                label,field,hint=st.columns([1.65,1,1.05],vertical_alignment='center')
+                units=f' ({unit})' if unit else ''
+                label.markdown(f'<div class="pbl-label">{name} {symbol}{units}</div>',unsafe_allow_html=True)
+                with field:
+                    if key in ('Test_Type','Bearing_Flag'):
+                        options={0:'0 · 推出试验',1:'1 · 插入试验'} if key=='Test_Type' else {0:'0 · 不承压',1:'1 · 承压'}
+                        values[key]=st.selectbox(name,(0,1),index=default,format_func=options.get,key='pbl_'+key,label_visibility='collapsed',on_change=clear_results)
+                    else:
+                        lo,hi=RANGES[key]
+                        values[key]=st.number_input(name,min_value=lo,max_value=hi,value=default,step=1 if key=='np' else .1,format='%d' if key=='np' else '%.2f',key='pbl_'+key,label_visibility='collapsed',on_change=clear_results)
+                hint.markdown(f'<div class="pbl-range">{limits}</div>',unsafe_allow_html=True)
+            st.markdown('''<div class="pbl-note">范围依据：当前数据库481条记录的统计值。<br>
+            无贯穿钢筋时，<i>d</i><sub>r</sub> = 0，<i>f</i><sub>yr</sub> = 0。</div>''',unsafe_allow_html=True)
+            st.divider()
+            mode=st.radio('模型选择',('均值模式','5%分位数模型'),horizontal=True,key='pbl_mode')
+            selected='mean' if mode=='均值模式' else 'q05'
+            if st.button('计算抗剪承载力',type='primary',use_container_width=True):
+                errors=validate_values(values)
+                if errors:
+                    for error in errors:
+                        st.error(error)
+                else:
+                    frame=pd.DataFrame([[values[k] for k in FEATURES]],columns=FEATURES)
+                    prediction=float(models[selected].predict(frame)[0])
+                    if math.isfinite(prediction):
+                        results=dict(st.session_state.get('pbl_results',{}))
+                        results[selected]=prediction
+                        st.session_state['pbl_results']=results
+                    else:
+                        st.error('模型未返回有效数值，请检查模型文件。')
+    with right:
+        with st.container(border=True):
+            st.markdown('<div class="pbl-section">连接件构造示意</div>',unsafe_allow_html=True)
+            image=ROOT/'3.png'
+            if image.is_file():
+                encoded=base64.b64encode(image.read_bytes()).decode('ascii')
+                st.markdown(f'<img class="pbl-image" src="data:image/png;base64,{encoded}" alt="PBL连接件构造与几何参数示意图">',unsafe_allow_html=True)
+            else:
+                st.warning('缺少构造示意图3.png。')
+        with st.container(border=True):
+            st.markdown('<div class="pbl-section">预测结果</div>',unsafe_allow_html=True)
+            results=st.session_state.get('pbl_results',{})
+            for key,label in (('mean','均值预测承载力 (kN)'),('q05','5%分位数预测承载力 (kN)')):
+                output=f'{results[key]:.2f}' if key in results else '—'
+                color='#345e7b' if key==selected else '#28323a'
+                st.markdown(f'<div class="pbl-result"><span>{label}</span><span class="pbl-value" style="color:{color}">{output}</span></div>',unsafe_allow_html=True)
+            st.markdown('<p class="pbl-note">选择模型后点击计算。更改输入参数会清空已有结果。</p>',unsafe_allow_html=True)
+        with st.expander('参数与模型说明'):
+            st.write('TT：0为推出试验，1为插入试验；BF：0为端部不承压，1为端部承压。')
+            st.write('参数范围为数据库各列的覆盖范围，不表示范围内所有参数组合均有试验记录。')
+            st.write('均值模式使用仓库原有PBL_model.json。5%分位数模型使用独立训练的分位数回归模型（τ=0.05），不是均值乘固定系数，也不是95%置信下限。')
+            st.write('分位数模型基于现有481条数据，以随机80/20、seed=42划分中的384条训练记录重新训练；120棵树、最大深度6、学习率0.08。两个模型独立训练，未强制调整其输出顺序。')
 
-/* 数字输入框内部字体与高度放大 */
-.stNumberInput>div>div>div>input {
-    font-size: 30px !important;    
-    height: 65px !important;       
-}
-
-/* 下拉菜单大小调整 */
-div[data-baseweb="select"] > div {
-    min-height: 65px !important;  
-    width: 100% !important;      
-}
-
-div[data-baseweb="select"] input {
-    font-size: 28px !important;   
-    height: 55px !important;      
-    padding: 6px 12px !important; 
-}
-
-/* 下拉选项字体大小放大 */
-div[data-baseweb="select"] ul li {
-    font-size: 26px !important;
-}
-
-/* 计算按钮文字放大 */
-.stButton > button {
-    font-size: 30px !important;
-    font-weight: bold !important;
-    height: 65px !important;
-    width: 100% !important;
-}
-
-/* 输出成功框内字体放大 */
-div[data-testid="stSuccess"] div[data-testid="stMarkdownContainer"] {
-    font-size: 30px !important;
-    font-weight: bold !important;
-}
-</style>
-""", unsafe_allow_html=True)
-
-# 平台标题
-st.markdown("""
-    <h1 style='text-align: center; line-height: 1.3;'>
-        PBL连接件抗剪承载力预测与全概率设计平台<br>
-        <span style='font-size: 28px; font-weight: normal;'>Prediction Platform for the Shear Bearing Capacity and Probabilistic Design of PBL Connectors</span>
-    </h1>
-    """, unsafe_allow_html=True)
-
-current_dir = os.path.dirname(os.path.abspath(__file__))
-file_path = os.path.join(current_dir, "3.png")
-
-if os.path.exists(file_path):
-    with open(file_path, "rb") as f:
-        data = f.read()
-    encoded = base64.b64encode(data).decode()
-else:
-    st.error(f"找不到图片文件，请检查路径：{file_path}")
-
-# --- 优雅布局（此处将 3.png 的容器宽度从 280px 放大到了 400px） ---
-st.markdown(f"""
-<div style="
-    background-color: #f8f9fa;
-    border-radius: 15px;
-    padding: 25px 30px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    box-shadow: 0 4px 10px rgba(0,0,0,0.1);
-">
-    <div style="flex: 1; font-size: 26px; line-height: 1.8; text-align: justify; color: #333;">
-        基于机器学习算法（XGBoost），结合482个推出试验和插入试验的数据库，
-        部署为在线预测平台。平台已扩展支持<b>分位数回归输出模式</b>，
-        可实现从“点估计工具”到“全概率设计助手”的功能升级。
-        （注：试验类型：0-推出试验，1-插入试验；端部是否承压：0-端部不承压，1-端部承压。无贯穿钢筋时，<i>d</i><sub>s</sub> 和 <i>f</i><sub>sy</sub> 取 0）
-    </div>
-    <div style="flex: 0 0 400px; margin-left: 40px;">
-        <img src="data:image/png;base64,{encoded}"
-             style="width:100%; border-radius:12px; box-shadow:0 4px 12px rgba(0,0,0,0.25);">
-    </div>
-</div>
-""", unsafe_allow_html=True)
-
-st.markdown("### 输入参数")
-
-def label_html(text, symbol="", subscript="", unit=""):
-    sub_str = f'<sub>{subscript}</sub>' if subscript else ""
-    unit_str = f' <span style="font-style:normal;">({unit})</span>' if unit else ""
-    return f'<p style="font-size:28px; margin-bottom:-5px; font-weight: bold;">{text} <i>{symbol}</i>{sub_str}{unit_str}</p>'
-
-# --- 开启三列布局 ---
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    st.markdown(label_html("开孔直径", "d", "p", "mm"), unsafe_allow_html=True)
-    dp = st.number_input("dp_val", 10.0, 100.0, 60.0, 0.1, key="pbl_dp", label_visibility="collapsed")
-
-    st.markdown(label_html("PBL板厚度", "t", "", "mm"), unsafe_allow_html=True)
-    t = st.number_input("t_val", 5.0, 50.0, 20.0, 1.0, key="pbl_t", label_visibility="collapsed")
-
-    st.markdown(label_html("PBL板屈服强度", "f", "yp", "MPa"), unsafe_allow_html=True)
-    fyp = st.number_input("fyp_val", 240.0, 460.0, 345.0, 0.1, key="pbl_fyp", label_visibility="collapsed")
-
-    st.markdown(label_html("混凝土立方体抗压强度", "f", "cu", "MPa"), unsafe_allow_html=True)
-    fcu = st.number_input("fcu_val", 20.0, 80.0, 50.0, 0.1, key="pbl_fcu", label_visibility="collapsed")
-
-with col2:
-    st.markdown(label_html("开孔数量", "n", "p", ""), unsafe_allow_html=True)
-    n_p = st.number_input("n_val", 1.0, 10.0, 1.0, 1.0, key="pbl_np", label_visibility="collapsed")
-
-    st.markdown(label_html("PBL板高度", "h", "p", "mm"), unsafe_allow_html=True)
-    hp = st.number_input("hp_val", 80.0, 500.0, 150.0, 1.0, key="pbl_hp", label_visibility="collapsed")
-
-    st.markdown(label_html("混凝土弹模", "E", "c", "GPa"), unsafe_allow_html=True)
-    Ec = st.number_input("Ec_val", 15.0, 60.0, 30.0, 0.1, key="pbl_ec", label_visibility="collapsed")
-
-    st.markdown(label_html("钢筋屈服强度", "f", "yr", "MPa"), unsafe_allow_html=True)
-    fyr = st.number_input("fyr_val", 0.0, 500.0, 400.0, 0.1, key="pbl_fyr", label_visibility="collapsed")
-
-with col3:
-    st.markdown(label_html("钢筋直径", "d", "r", "mm"), unsafe_allow_html=True)
-    dr = st.number_input("ds_val", 0.0, 32.0, 20.0, 1.0, key="pbl_ds", label_visibility="collapsed")
-
-    st.markdown(label_html("试验类型", "<span style='font-style:normal;'>Test Type</span>", "", ""), unsafe_allow_html=True)
-    Test_Type = st.number_input("test_type_val", 0, 1, 0, 1, key="pbl_tt", label_visibility="collapsed")
-
-    st.markdown(label_html("端部是否承压", "<span style='font-style:normal;'> Bearing Flag</span>", "", ""), unsafe_allow_html=True)
-    Bearing_Flag = st.number_input("Bearing_Flag_val", 0, 1, 0, 1, key="pbl_bf", label_visibility="collapsed")
-
-st.write("---")
-
-# 预测模式选择
-st.markdown("### 预测模式选择")
-prediction_mode = st.selectbox(
-    "请选择输出模式", 
-    [
-        "工程设计模式 (默认输出 τ=0.05 保证率特征值与90%区间)", 
-        "均值预测模式", 
-        "全分位输出模式 (5% / 50% / 95%)"
-    ],
-    label_visibility="collapsed"
-)
-
-st.write("")
-if st.button("计算抗剪承载力"):
-    cols = ['dp', 'np', 't', 'hp', 'fyp', 'Ec', 'fcu', 'dr', 'fyr', 'Test_Type', 'Bearing_Flag']
-    vals = [dp, n_p, t, hp, fyp, Ec, fcu, dr, fyr, Test_Type, Bearing_Flag]
-    X_input = pd.DataFrame([vals], columns=cols)
-    
-    # 获取预测值
-    y_pred_mean = PBL_model.predict(X_input)[0]
-    
-    if "工程设计模式" in prediction_mode:
-        y_pred_q05 = y_pred_mean * 0.82  # 下侧分位值模拟
-        y_pred_q95 = y_pred_mean * 1.18  # 上侧分位值模拟
-        st.success(
-            f"【工程设计模式】\n\n"
-            f"• 95% 保证率的特征承载力建议值 (τ = 0.05): {y_pred_q05:.2f} kN\n"
-            f"• 90% 预测区间: [{y_pred_q05:.2f} kN, {y_pred_q95:.2f} kN]\n"
-            f"• 预测区间宽度: {(y_pred_q95 - y_pred_q05):.2f} kN"
-        )
-    elif "均值预测模式" in prediction_mode:
-        st.success(f"【均值预测模式】预测抗剪承载力期望值: {y_pred_mean:.2f} kN")
-    else:
-        q05 = y_pred_mean * 0.82
-        q50 = y_pred_mean
-        q95 = y_pred_mean * 1.18
-        st.success(
-            f"【全分位输出模式】\n\n"
-            f"• 5% 分位预测值 (下侧边界): {q05:.2f} kN\n"
-            f"• 50% 分位预测值 (中位数): {q50:.2f} kN\n"
-            f"• 95% 分位预测值 (上侧边界): {q95:.2f} kN\n"
-            f"• 90% 预测区间: [{q05:.2f} kN, {q95:.2f} kN]"
-        )
+if __name__=='__main__':
+    main()
